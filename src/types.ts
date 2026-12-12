@@ -36,29 +36,16 @@ export interface Regime {
   secondaryParams: DistParams | null;
 }
 
-// Visual behavior parameters derived from regime + audio
+// How the plate moves, derived from the regime and audio, eased frame to frame
 export interface VisualParams {
-  // Structural
-  spread: number;          // how spread out elements are
-  clustering: number;      // tendency to group
-  symmetry: number;        // bilateral/radial symmetry strength
-  quantization: number;    // discrete vs continuous motion
-
-  // Motion
-  speed: number;           // base animation speed
-  decay: number;           // trail/ghost persistence (0=instant, 1=forever)
+  decay: number;           // how long displacement lingers
   jitter: number;          // fine perturbation intensity
   displacement: number;    // large-scale warping
-
-  // Events
-  burstProbability: number; // chance of spawning event per frame
-  burstMagnitude: number;   // intensity of burst events
-  extremeEvent: boolean;    // rare dramatic visual moment
-
-  // Audio-reactive modifiers
-  bassWarp: number;        // structural compression from bass
-  midMorph: number;        // shape tension from mids
-  trebleFragmentation: number; // fine detail from highs
+  burstProbability: number; // samples per frame on the rug
+  burstMagnitude: number;   // extra samples on an onset
+  bassWarp: number;        // plate stretch from bass
+  midMorph: number;        // displacement gain from mids
+  trebleFragmentation: number; // jitter gain from highs
 }
 
 // How strongly each act's force shapes the plate (all 0–1, eased between acts)
@@ -66,6 +53,7 @@ export interface PlateDrive {
   noise: number;           // act II: displacement from sampled noise / live features
   net: Float32Array;       // act III: network outputs (-1..1), spread across the plate
   netAmt: number;
+  limit: number;           // act IV: ridges become the laws of partial sums
 }
 
 // Seeded RNG state

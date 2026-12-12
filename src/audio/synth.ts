@@ -10,6 +10,7 @@ interface Grain {
 }
 
 const TAU = Math.PI * 2;
+const BANDS = 16;
 
 // Sound made only of draws from the current distributions: Poisson-timed sine grains
 // whose pitch and loudness are samples, over a bed of i.i.d. per-sample draws.
@@ -29,6 +30,12 @@ export class NoiseSynth {
   readonly features: AudioFeatures = {
     volume: 0, bass: 0, mid: 0, treble: 0, onset: false, spectralCentroid: 0, spectralFlux: 0,
   };
+  // Log-spaced band energies (40 Hz – 16 kHz) like the analyser's, so where nothing
+  // can be captured the act III net can listen to this noise instead.
+  readonly bands = new Float32Array(BANDS);
+  private bandState = new Float32Array(BANDS * 2);
+  private bandRate = 0;
+  private bandCoef = new Float32Array(BANDS * 2);
 
   constructor(rng: SeededRNG) {
     this.rng = rng;
@@ -98,6 +105,11 @@ export class NoiseSynth {
       ? sample(secondary, this.rng, secondaryParams!)
       : sample(primary, this.rng, params));
 
+    if (this.bandRate !== rate) this.tuneBands(rate);
+    const energy = new Float32Array(BANDS);
+    const st = this.bandState;
+    const co = this.bandCoef;
+
     const buf = new Float32Array(n);
     let onset = false;
     let tot = 0, low = 0, mid = 0, high = 0, crossings = 0, prev = 0;
@@ -124,6 +136,19 @@ export class NoiseSynth {
       x = Math.tanh((x + this.bed) * 1.2) * 0.8;
       buf[i] = x;
 
+      // Bandpass bank: trapezoidal state-variable filters, stable up to Nyquist.
+      for (let k = 0; k < BANDS; k++) {
+        const a1 = co[k * 2];
+        const g = co[k * 2 + 1];
+        const ic1 = st[k * 2];
+        const ic2 = st[k * 2 + 1];
+        const v1 = a1 * ic1 + g * a1 * (x - ic2);
+        const v2 = ic2 + g * v1;
+        st[k * 2] = 2 * v1 - ic1;
+        st[k * 2 + 1] = 2 * v2 - ic2;
+        energy[k] += v1 * v1;
+      }
+
       this.lowState += (x - this.lowState) * lowCoef;
       this.highState += (x - this.highState) * highCoef;
       tot += x * x;
@@ -145,6 +170,20 @@ export class NoiseSynth {
     f.spectralFlux = expDecay(f.spectralFlux, Math.min(1, Math.abs(volume - this.prevVolume) * 4), 0.2);
     f.onset = onset;
     this.prevVolume = volume;
+    for (let k = 0; k < BANDS; k++) {
+      this.bands[k] = expDecay(this.bands[k], Math.min(1, Math.sqrt(energy[k] / n) * 6), 0.3);
+    }
     return buf;
+  }
+
+  private tuneBands(rate: number) {
+    this.bandRate = rate;
+    const q = 1 / 2.5;
+    for (let k = 0; k < BANDS; k++) {
+      const fc = 40 * 400 ** ((k + 0.5) / BANDS);
+      const g = Math.tan((Math.PI * Math.min(fc, rate * 0.45)) / rate);
+      this.bandCoef[k * 2] = 1 / (1 + g * (g + q));
+      this.bandCoef[k * 2 + 1] = g;
+    }
   }
 }

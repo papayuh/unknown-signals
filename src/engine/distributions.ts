@@ -119,10 +119,28 @@ const SPECS: Record<DistributionType, Spec> = {
 
 export const ALL_DISTRIBUTIONS = Object.keys(SPECS) as DistributionType[];
 
-// Slow, deterministic parameter drift: same time in, same parameters out.
-export function paramsAt(type: DistributionType, time: number): DistParams {
+// Every law is steered by two knobs in [-1, 1]. Left alone they drift slowly and
+// deterministically (same time in, same knobs out); dragging the plate sets them.
+export function driftKnobs(type: DistributionType, time: number): [number, number] {
   const phase = ALL_DISTRIBUTIONS.indexOf(type) * 1.9;
-  return SPECS[type].params(Math.sin(time * 0.11 + phase), Math.sin(time * 0.073 + phase * 2.3));
+  return [Math.sin(time * 0.11 + phase), Math.sin(time * 0.073 + phase * 2.3)];
+}
+
+export function paramsFromKnobs(type: DistributionType, a: number, b: number): DistParams {
+  return SPECS[type].params(a, b);
+}
+
+export function paramsAt(type: DistributionType, time: number): DistParams {
+  const [a, b] = driftKnobs(type, time);
+  return SPECS[type].params(a, b);
+}
+
+export function domainOf(type: DistributionType): [number, number] {
+  return SPECS[type].domain;
+}
+
+export function isDiscrete(type: DistributionType): boolean {
+  return !!SPECS[type].discrete;
 }
 
 // A raw draw in the distribution's own units.

@@ -1,4 +1,4 @@
-import type { DistributionType, Regime, AudioFeatures } from '../types';
+import type { AudioFeatures, DistParams, DistributionType, Regime } from '../types';
 import type { SeededRNG } from '../types';
 import { lerp } from '../utils';
 import { ALL_DISTRIBUTIONS, paramsAt } from './distributions';
@@ -26,6 +26,9 @@ export class MarkovEngine {
   // Smoothed transition blend target
   private blendTarget = 0;
 
+  // Where a law's parameters come from at a given engine time (the drift, or a hand).
+  law: (type: DistributionType, time: number) => DistParams = paramsAt;
+
   constructor(rng: SeededRNG) {
     this.rng = rng;
     this.regime = {
@@ -43,8 +46,8 @@ export class MarkovEngine {
   update(audio: AudioFeatures, dt: number) {
     this.step(audio, dt);
     const r = this.regime;
-    r.params = paramsAt(r.primary, r.time);
-    r.secondaryParams = r.secondary ? paramsAt(r.secondary, r.time) : null;
+    r.params = this.law(r.primary, r.time);
+    r.secondaryParams = r.secondary ? this.law(r.secondary, r.time) : null;
   }
 
   private step(audio: AudioFeatures, dt: number) {

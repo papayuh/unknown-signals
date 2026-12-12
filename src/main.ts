@@ -4,18 +4,21 @@ import { AudioAnalyzer } from './audio/analyzer';
 import { canCaptureTab, canMonitor, captureDisplayAudio, captureMonitor } from './audio/capture';
 import { NoiseSynth } from './audio/synth';
 import { describe } from './engine/distributions';
+import { Hand } from './engine/hand';
 import { MarkovEngine } from './engine/markov';
 import { LAYERS, TinyNet } from './engine/network';
 import { SeedManager } from './engine/seeds';
 import { Renderer } from './visual/renderer';
-import type { AudioFeatures, PlateDrive } from './types';
-import { lerp } from './utils';
+import { plateGeometry } from './visual/layers/ridgelines';
+import type { AudioFeatures, DistributionType, PlateDrive } from './types';
+import { lerp, reduceMotion } from './utils';
 
-// Three acts:
+// Four acts:
 //   I   silence — the distributions themselves, drawn as densities
 //   II  noise   — sound synthesised from their samples shakes the plate
 //   III this computer — live audio through a tiny net whose weights are samples
-type Act = 0 | 1 | 2;
+//   IV  the limit — sums of draws, standardised, walking toward the normal
+type Act = 0 | 1 | 2 | 3;
 
 const audio = new AudioAnalyzer();
 const seeds = new SeedManager();
@@ -23,19 +26,32 @@ const markov = new MarkovEngine(seeds.stream('markov'));
 const synth = new NoiseSynth(seeds.stream('synth'));
 const net = new TinyNet(seeds.stream('net'));
 const renderer = new Renderer(seeds);
+const hand = new Hand();
+const law = (type: DistributionType, time: number) => hand.paramsAt(type, time);
+markov.law = law;
 
-const drive: PlateDrive = { noise: 0, net: new Float32Array(LAYERS[LAYERS.length - 1]), netAmt: 0 };
-const TARGETS: Record<Act, { noise: number; net: number }> = {
-  0: { noise: 0, net: 0 },
-  1: { noise: 1, net: 0 },
-  2: { noise: 0.45, net: 1 },
+// Where nothing can be captured (phones, Safari), act III listens to act II's noise.
+const selfListen = !canCaptureTab && !canMonitor;
+
+const drive: PlateDrive = {
+  noise: 0, net: new Float32Array(LAYERS[LAYERS.length - 1]), netAmt: 0, limit: 0,
 };
-// While nobody touches anything, the piece drifts between silence and noise.
-const IDLE_SECONDS: Record<Act, number> = { 0: 30, 1: 60, 2: Infinity };
+const TARGETS: Record<Act, { noise: number; net: number; limit: number }> = {
+  0: { noise: 0, net: 0, limit: 0 },
+  1: { noise: reduceMotion ? 0.35 : 1, net: 0, limit: 0 },
+  2: { noise: reduceMotion ? 0.2 : 0.45, net: 1, limit: 0 },
+  3: { noise: 0, net: 0, limit: 1 },
+};
+// While nobody touches anything, the piece drifts silence -> noise -> limit -> silence.
+const IDLE: Partial<Record<Act, [seconds: number, next: Act]>> = {
+  0: [30, 1],
+  1: [40, 3],
+  3: [40, 0],
+};
 
 let act: Act = 0;
 let actStarted = performance.now();
-let wandering = true;
+let wandering = !reduceMotion;
 let stream: MediaStream | null = null;
 let printDensity = 0; // non-zero while a print frame is pending
 
@@ -47,33 +63,37 @@ const ui = buildUI();
 
 const sketch = (p: p5) => {
   p.setup = () => {
+    p.pixelDensity(Math.min(2, window.devicePixelRatio || 1));
     p.createCanvas(p.windowWidth, p.windowHeight);
     p.colorMode(p.RGB, 255, 255, 255, 255);
-    renderer.init(p);
+    bindHand((p.drawingContext as CanvasRenderingContext2D).canvas);
   };
 
   p.draw = () => {
-    if (wandering && (performance.now() - actStarted) / 1000 > IDLE_SECONDS[act]) {
-      setAct(act === 0 ? 1 : 0);
-    }
+    const idle = IDLE[act];
+    if (wandering && idle && (performance.now() - actStarted) / 1000 > idle[0]) setAct(idle[1]);
 
     const dt = Math.min(0.1, p.deltaTime / 1000);
     let features = calm;
     if (act === 2 && audio.active) {
       features = audio.getFeatures();
       drive.net.set(net.forward(audio.bands));
-    } else if (act !== 2) {
+    } else if (act !== 2 || selfListen) {
       const synthFeatures = synth.pump(dt, markov.regime);
-      if (act === 1) features = synthFeatures;
+      if (act === 1 || act === 2) features = synthFeatures;
+      if (act === 2) drive.net.set(net.forward(synth.bands));
     }
     net.update(markov.regime);
 
     const target = TARGETS[act];
     drive.noise = lerp(drive.noise, target.noise, 0.03);
     drive.netAmt = lerp(drive.netAmt, target.net, 0.03);
+    drive.limit = lerp(drive.limit, target.limit, 0.04);
 
-    markov.update(features, dt);
-    renderer.draw(p, features, markov.regime, drive, net);
+    // Reduced motion: the laws still drift, at a third of the pace.
+    markov.update(features, reduceMotion ? dt / 3 : dt);
+    hand.update(markov.regime.time, performance.now());
+    renderer.draw(p, features, markov.regime, drive, net, law);
 
     if (printDensity) savePrint(p);
 
@@ -82,28 +102,75 @@ const sketch = (p: p5) => {
 
   p.windowResized = () => {
     p.resizeCanvas(p.windowWidth, p.windowHeight);
-    renderer.resize(p);
   };
 
   p.keyPressed = () => {
-    if (p.key === '1' || p.key === '2' || p.key === '3') chooseAct(Number(p.key) - 1 as Act);
+    if (p.key >= '1' && p.key <= '4') chooseAct(Number(p.key) - 1 as Act);
     if (p.key === 'p' || p.key === 'P') requestPrint(p);
+    const nudge = ({ ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] } as const)[
+      p.key as 'ArrowLeft'
+    ];
+    if (nudge) {
+      const r = markov.regime;
+      const [a, b] = hand.knobsAt(r.primary, r.time);
+      hand.set(a + nudge[0] * 0.1, b + nudge[1] * 0.1);
+      hand.release(performance.now());
+      wandering = false;
+      return false;
+    }
   };
 };
+
+// Drag the plate: across sets the law's first parameter, up and down its second.
+function bindHand(canvas: HTMLCanvasElement) {
+  const knobs = (e: PointerEvent) => {
+    const { left, width, boxTop, bottom } = renderer.plate;
+    hand.set(((e.clientX - left) / width) * 2 - 1, 1 - ((e.clientY - boxTop) / (bottom - boxTop)) * 2);
+  };
+  canvas.addEventListener('pointerdown', (e) => {
+    wandering = false;
+    knobs(e);
+    hand.held = true;
+    document.body.classList.add('is-held');
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (hand.held) knobs(e);
+  });
+  const up = () => {
+    hand.release(performance.now());
+    document.body.classList.remove('is-held');
+  };
+  canvas.addEventListener('pointerup', up);
+  canvas.addEventListener('pointercancel', up);
+}
 
 // Act III needs a stream; asking for it is the way in.
 function chooseAct(next: Act) {
   wandering = false;
-  if (next === 2 && !audio.active) void listen(openDefault);
+  if (next === 2 && !audio.active && !selfListen) void listen(openDefault);
   else setAct(next);
 }
 
 function setAct(next: Act) {
   act = next;
   actStarted = performance.now();
-  if (next !== 1 && synth.audible) void toggleHear(false);
+  const noisy = next === 1 || (next === 2 && selfListen);
+  if (!noisy && synth.audible) void toggleHear(false);
   document.body.dataset.act = String(next);
   ui.acts.forEach((b, i) => b.setAttribute('aria-pressed', String(i === next)));
+  ui.caption.textContent = caption(next);
+}
+
+function caption(a: Act): string {
+  return [
+    'each line is a probability density. the lines behind it are the same law, seconds earlier. drag across the plate to set its parameters.',
+    'sound made only from samples of that law. it shakes the plate, and every sample lands as a tick underneath.',
+    selfListen
+      ? 'this device can’t share its sound, so a tiny network listens to act ii’s noise. its weights are samples of the law.'
+      : 'whatever this computer is playing, through a tiny network whose weights are samples of the law.',
+    `add up n draws and rescale. one draw at the back, ${renderer.plate.lines} at the front: every law here walks toward the same bell.`,
+  ][a];
 }
 
 async function toggleHear(on = !synth.audible) {
@@ -178,18 +245,21 @@ function savePrint(p: p5) {
 
 function updateReadout(f: AudioFeatures) {
   const r = markov.regime;
-  const law = describe(r.primary, r.params);
+  const now = describe(r.primary, r.params);
   ui.law.textContent = [
-    `p(x) = ${law} → ridge height`,
-    `x ~ ${law} → noise → ridge displacement`,
-    `W ~ ${law} → net ${LAYERS.join('·')} → ridge displacement`,
+    `p(x) = ${now} → ridge height`,
+    `x ~ ${now} → noise → ridge displacement`,
+    `W ~ ${now} → net ${LAYERS.join('·')} → ridge displacement`,
+    `Zₙ = (X₁ + … + Xₙ − nμ) / σ√n,  X ~ ${now}`,
   ][act];
   ui.blend.textContent = r.secondary && r.blend > 0.02
     ? `+ ${Math.round(r.blend * 100)}% ${describe(r.secondary, r.secondaryParams!)}`
     : '';
   ui.live.textContent = act === 0
-    ? `ridges are the density, each one 1.2 s older than the one in front`
-    : `vol ${f.volume.toFixed(2)}  bass ${f.bass.toFixed(2)}  mid ${f.mid.toFixed(2)}  hi ${f.treble.toFixed(2)}`;
+    ? 'each ridge back is the law 1.2 s earlier'
+    : act === 3
+      ? `n = 1 at the back … ${renderer.plate.lines} at the front · dashed: N(0, 1)`
+      : `vol ${f.volume.toFixed(2)}  bass ${f.bass.toFixed(2)}  mid ${f.mid.toFixed(2)}  hi ${f.treble.toFixed(2)}`;
 }
 
 function note(text: string) {
@@ -200,27 +270,30 @@ function buildUI() {
   const shell = document.createElement('div');
   shell.id = 'signal-ui';
   shell.innerHTML = `
-    <header class="title-block">
-      <div class="eyebrow">three studies in probability</div>
+    <header class="head">
       <h1 class="title">Unknown Signals</h1>
+      <p class="eyebrow">four studies in probability</p>
       <nav class="acts" aria-label="acts">
         <button type="button" data-act="0">i. silence</button>
         <button type="button" data-act="1">ii. noise</button>
         <button type="button" data-act="2">iii. this computer</button>
+        <button type="button" data-act="3">iv. the limit</button>
       </nav>
+      <p class="caption" id="caption"></p>
     </header>
-    <div class="readout" aria-live="off">
-      <div id="ro-law"></div>
-      <div id="ro-blend"></div>
-      <div id="ro-live"></div>
-    </div>
     <div class="controls">
       <button type="button" id="hear" class="for-noise" aria-pressed="false">hear it</button>
       <button type="button" id="listen" class="needs-capture">listen to this computer</button>
       <button type="button" id="monitor" class="needs-capture" hidden>listen to this computer</button>
       <button type="button" id="print" title="save this frame as a png (p)">print</button>
-      <div class="note" id="note"></div>
+      <p class="note" id="note"></p>
     </div>
+    <div class="stage" id="stage"></div>
+    <footer class="readout" aria-live="off">
+      <div id="ro-law"></div>
+      <div id="ro-blend"></div>
+      <div id="ro-live"></div>
+    </footer>
   `;
   document.body.appendChild(shell);
 
@@ -229,6 +302,7 @@ function buildUI() {
     acts: [...shell.querySelectorAll<HTMLButtonElement>('.acts button')],
     hear: $<HTMLButtonElement>('#hear'),
     print: $<HTMLButtonElement>('#print'),
+    caption: $('#caption'),
     law: $('#ro-law'),
     blend: $('#ro-blend'),
     live: $('#ro-live'),
@@ -243,15 +317,18 @@ function buildUI() {
 
   $('#listen').hidden = !canCaptureTab;
   $('#monitor').hidden = !canMonitor;
-  if (!canCaptureTab) {
-    refs.note.textContent = canMonitor
-      ? 'tab audio needs desktop chrome. on linux this browser can listen to a system monitor.'
-      : 'sound capture needs desktop chrome. this is the pure math piece.';
-  }
-  if (!canCaptureTab && !canMonitor) {
-    document.body.classList.add('no-capture');
-    refs.acts[2].disabled = true;
-  }
+  if (canMonitor) refs.note.textContent = 'on linux this browser listens to a system monitor.';
+  if (selfListen) document.body.classList.add('no-capture');
+
+  // The layout decides where the plate goes; the canvas follows it.
+  const stage = $('#stage');
+  new ResizeObserver(() => {
+    const r = stage.getBoundingClientRect();
+    renderer.stage = { x: r.left, y: r.top, w: r.width, h: r.height };
+    renderer.plate = plateGeometry(renderer.stage, drive.netAmt);
+    refs.caption.textContent = caption(act);
+  }).observe(stage);
+
   document.body.dataset.act = '0';
   refs.acts[0].setAttribute('aria-pressed', 'true');
   return refs;
