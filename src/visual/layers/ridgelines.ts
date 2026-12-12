@@ -86,7 +86,8 @@ export class RidgelineLayer {
     const limit = this.updateSums(regime, drive.limit, lines);
 
     const spacing = (bottom - top) / (lines - 1);
-    const displacementScale = 22 + params.displacement * 74 + params.midMorph * 44;
+    // Tuned on a plate with ~100 px peaks; scaled so the noise stays in the plate's air.
+    const displacementScale = (22 + params.displacement * 74 + params.midMorph * 44) * 0.6 * (peak / 100);
     const jitterScale = reduceMotion ? 0 : params.jitter * 6 + params.trebleFragmentation * 9;
     const wobble = reduceMotion ? 0 : spacing * 0.12;
     const net = drive.net;

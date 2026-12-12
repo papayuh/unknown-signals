@@ -148,7 +148,7 @@ function bindHand(canvas: HTMLCanvasElement) {
 // Act III needs a stream; asking for it is the way in.
 function chooseAct(next: Act) {
   wandering = false;
-  if (next === 2 && !audio.active) void listen(openDefault);
+  if (next === 2 && !audio.active && !selfListen) void listen(openDefault);
   else setAct(next);
 }
 
