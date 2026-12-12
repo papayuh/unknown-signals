@@ -20,3 +20,6 @@ export function smoothstep(edge0: number, edge1: number, x: number): number {
 export function expDecay(current: number, target: number, rate: number): number {
   return current + (target - current) * rate;
 }
+
+export const reduceMotion = typeof matchMedia === 'function'
+  && matchMedia('(prefers-reduced-motion: reduce)').matches;
